@@ -750,6 +750,9 @@ struct GameUiRuntime {
     bool phone_symbols_ok = false;
     bool phone_event_symbols_ok = false;
     bool phone_flow_symbols_ok = false;
+    using HandsetFrame = int32_t (VISE_CALL *)(uintptr_t);
+    std::atomic<HandsetFrame> handset_frame{nullptr};
+    std::atomic<uint32_t> handset_reports{0u};
     std::atomic<bool> phone_ready{false};
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};

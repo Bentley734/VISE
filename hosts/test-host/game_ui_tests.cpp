@@ -71,6 +71,11 @@ struct Fake {
     void* dictionary_texture = nullptr;
     std::array<uint8_t, 8> uploaded_pixels{};
     uint64_t uploaded_size = 0u;
+    uintptr_t frame_resource = 0u;
+    uintptr_t frame_memory = 0u;
+    unsigned frame_misses = 0;
+    uint32_t frame_notifications = 0u;
+    int32_t frame_result = 1;
     int texture_release_calls = 0;
     std::array<uint8_t, 0x40> store{};
     RecordSnapshot posted{};
@@ -276,6 +281,8 @@ void* fake_create_texture(
     auto& texture = g_fake.dictionary_texture == g_fake.texture.data()
         ? g_fake.replacement_texture : g_fake.texture;
     texture.fill(0);
+    std::memcpy(texture.data() + 0x18u, &g_fake.frame_memory, sizeof(g_fake.frame_memory));
+    std::memcpy(texture.data() + 0x20u, &g_fake.frame_resource, sizeof(g_fake.frame_resource));
     *reinterpret_cast<uint16_t*>(texture.data() + 0x46u) = 1u;
     if (g_fake.replace_pictures) {
         const uint8_t* pixels = nullptr;
@@ -1409,6 +1416,68 @@ bool test_picture_key()
     CHECK(game_ui_picture_key("larp_test") == 0x816FDEA548FC0DDBull);
     CHECK(game_ui_picture_key("app_icon_settings") == 0x6FC7906F07CE87BAull);
     CHECK(game_ui_picture_key("Phone_Home_Background_01") == 0xC58E8A5D46542B25ull);
+    return true;
+}
+
+int32_t VISE_CALL fake_handset_frame(uintptr_t resource)
+{
+    if (resource == 0xdead0000u) {
+        ++g_fake.frame_misses;
+        return 0;
+    }
+    const auto expected = g_fake.frame_resource && g_fake.frame_resource != 0xdead0000u
+                        ? g_fake.frame_resource : g_fake.frame_memory;
+    if (!resource || resource != expected || g_fake.uploaded_size != 512u * 1024u * 4u ||
+        g_fake.uploaded_pixels[0] != (g_fake.frame_notifications & 1u))
+        return -1;
+    ++g_fake.frame_notifications;
+    return g_fake.frame_result;
+}
+
+bool test_handset_frames()
+{
+    for (auto name : {"gd_display_0", "gd_display_1", "gd_display_2", "gd_display_3",
+                      "gd_display_4", "gd_display", "other_screen"}) {
+        g_fake = {};
+        g_fake.replace_pictures = true;
+        GameUiRuntime runtime{};
+        configure_runtime(runtime, nullptr);
+        runtime.image_base = 0x140000000ull;
+        const uint64_t vtable = runtime.image_base + 0x61CF7C0ull;
+        std::memcpy(g_fake.store.data(), &vtable, sizeof(vtable));
+        const auto* api = make_game_ui_api(runtime);
+        runtime.picture_ready = true;
+        runtime.handset_frame.store(&fake_handset_frame);
+        std::vector<uint8_t> pixels(512u * 1024u * 4u);
+        uint64_t key = 0;
+        auto upload = [&]() {
+            return api->picture_rgba(api->ctx, name, 512, 1024, pixels.data(), pixels.size(), &key);
+        };
+        const bool handheld = std::string_view(name).starts_with("gd_display_") && name[11] < '4';
+        for (unsigned i = 0; i < 8; ++i) {
+            pixels[0] = static_cast<uint8_t>(i & 1u);
+            g_fake.frame_memory = 0x40000u + 0x1000u * (i % 2u);
+            g_fake.frame_resource = i < 2 ? 0u : i < 4 ? 0xdead0000u : 0x10000u + 64u * (i % 2u);
+            CHECK(upload() == VISE_OK);
+            CHECK(g_fake.frame_notifications == (handheld ? i + 1u : 0u));
+        }
+        CHECK(g_fake.frame_misses == (handheld ? 2u : 0u));
+        if (handheld) {
+            auto* previous = g_fake.dictionary_texture;
+            const auto released = g_fake.texture_release_calls;
+            g_fake.frame_result = -1;
+            pixels[0] = 0;
+            CHECK(upload() == VISE_ERR_UNAVAILABLE);
+            CHECK(g_fake.dictionary_texture == previous && g_fake.lock_depth == 0);
+            CHECK(g_fake.texture_release_calls == released + 1);
+            g_fake.frame_result = 1;
+            pixels[0] = 1;
+            CHECK(upload() == VISE_OK && g_fake.dictionary_texture != previous);
+            CHECK(g_fake.frame_notifications == 10);
+            runtime.handset_frame.store(nullptr);
+            CHECK(upload() == VISE_OK && g_fake.frame_notifications == 10);
+        }
+    }
     return true;
 }
 
@@ -14524,6 +14593,8 @@ bool test_settings_pages_api()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--handset-frames")
+        return test_handset_frames() ? 0 : 1;
     if (argc == 2 && std::string_view(argv[1]) == "--map-sprite-variants")
         return test_map_sprite_variants() ? 0 : 1;
 

@@ -3248,6 +3248,10 @@ struct TextureSourceBytes {
 
 struct PictureInsert {
     GameUiGame* game = nullptr;
+    GameUiRuntime::HandsetFrame handset_frame = nullptr;
+    int32_t frame_status = 0;
+    bool tried_resource = false;
+    bool tried_memory = false;
     uint64_t image_base = 0u;
     uint64_t key = 0u;
     uint32_t texture_hash = 0u;
@@ -3335,6 +3339,38 @@ void picture_insert_thunk(void* user)
         return;
     }
     insert.created = true;
+
+    // GameDevice rotates four dictionaries. A newly allocated texture
+    // can reuse an earlier frame's guest address. Tell Tequila after
+    // the pixels have been filled, before this dictionary exposes them.
+    if (insert.handset_frame) {
+        uintptr_t resource = 0;
+        std::memcpy(&resource, static_cast<const uint8_t*>(insert.texture) + 0x20u,
+                    sizeof(resource));
+        if (resource) {
+            insert.tried_resource = true;
+            insert.frame_status = insert.handset_frame(resource);
+        }
+        // Native can bind a placed view with no registered API resource.
+        // Only retry a missing entry, never an in-flight upload (-1).
+        if (insert.frame_status == 0) {
+            uintptr_t memory = 0;
+            std::memcpy(&memory, static_cast<const uint8_t*>(insert.texture) + 0x18u,
+                        sizeof(memory));
+            if (memory && memory != resource) {
+                insert.tried_memory = true;
+                insert.frame_status = insert.handset_frame(memory);
+            }
+        }
+        if (insert.frame_status < 0 && texture_slot) {
+            // Screen::put can repeat the last complete frame this tick.
+            // Keep the dictionary and its old texture reference intact.
+            game.release_texture(insert.texture);
+            insert.texture = nullptr;
+            insert.created = false;
+            return;
+        }
+    }
 
     if (texture_slot) {
         *texture_slot = insert.texture;
@@ -3506,6 +3542,9 @@ vise_status_t insert_txd_pixels(
     out_insert.height = height;
     out_insert.pixels = pixels;
     out_insert.replacing = replacing;
+    if (width == 512u && height == 1024u && name.size() == 12u &&
+        name.starts_with("gd_display_") && name.back() >= '0' && name.back() <= '3')
+        out_insert.handset_frame = runtime.handset_frame.load(std::memory_order_acquire);
     const auto insert_report = invoke_guarded(picture_insert_thunk, &out_insert);
 
     if (!call_lock(runtime, false)) {
@@ -3523,6 +3562,22 @@ vise_status_t insert_txd_pixels(
         return VISE_ERR_UNAVAILABLE;
     if (out_insert.collision)
         return VISE_ERR_INVALID_ARG;
+    if (out_insert.handset_frame && (out_insert.created || out_insert.frame_status < 0)) {
+        const int32_t status = out_insert.frame_status;
+        const uint32_t bit = status > 0 ? 1u : status < 0 ? 2u : 4u;
+        const uint32_t route = out_insert.tried_memory ? 8u : out_insert.tried_resource ? 16u : 32u;
+        const auto seen = runtime.handset_reports.fetch_or(bit | route, std::memory_order_relaxed);
+        if (!(seen & route))
+            report(runtime, out_insert.tried_memory ? "game ui phone: GameDevice checking placed atlas"
+                            : out_insert.tried_resource ? "game ui phone: GameDevice checking registered atlas"
+                            : "game ui phone: GameDevice no texture identifiers");
+        if (!(seen & bit))
+            report(runtime, status > 0 ? "game ui phone: GameDevice texture refresh confirmed"
+                            : status < 0 ? "game ui phone: GameDevice texture upload delayed"
+                                         : "game ui phone: GameDevice texture refresh unavailable");
+        if (status < 0 && !out_insert.created)
+            return VISE_ERR_UNAVAILABLE;
+    }
     if (!out_insert.created || !out_insert.registered) {
         std::array<char, 256> line{};
         std::snprintf(line.data(), line.size(), "game ui picture: the game %s for '%.96s' (%ux%u)",
@@ -22856,6 +22911,14 @@ uint32_t game_ui_radio_station_key(GameUiRuntime& runtime, uint32_t station_id) 
 
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept
 {
+    runtime.handset_reports.store(0u, std::memory_order_relaxed);
+    GameUiRuntime::HandsetFrame refresh = nullptr;
+#ifdef _WIN32
+    if (hooks_installed)
+        refresh = phone_win_proc<GameUiRuntime::HandsetFrame>(
+            GetModuleHandleW(L"tequila_native.dll"), "tequila_handset_texture_v1");
+#endif
+    runtime.handset_frame.store(refresh, std::memory_order_release);
     runtime.phone_ready.store(runtime.phone_symbols_ok && hooks_installed, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
@@ -27922,6 +27985,7 @@ bool init_game_ui(
         runtime.phone_callable_selected = 0u;
     }
     phone_lifecycle_reset(runtime);
+    runtime.handset_frame.store(nullptr, std::memory_order_release);
     runtime.map_symbols_ok = false;
     runtime.map_ready.store(false, std::memory_order_release);
     runtime.map_sprites_symbols_ok = false;
